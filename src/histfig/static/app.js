@@ -721,6 +721,48 @@ const store = (storage) => ({
 const prefs = store(() => localStorage);
 const session = store(() => sessionStorage);
 
+/* The chat page's side panels: drag the border between a panel and the chat to resize it,
+   double-click it for the usual width. The widths are kept in this browser. */
+const PANELS = { left: { pref: "panelLeft", width: 260, min: 180, max: 0.4 },
+                 right: { pref: "panelRight", width: 340, min: 260, max: 0.5 } }; // max: of the window
+const MIN_CHAT = 360; // the conversation in between keeps at least this
+function wireResizers(chatEl) {
+  const width = {};
+  const apply = (which) => chatEl.style.setProperty(`--${which}-w`, `${width[which]}px`);
+  const fit = (which, w) => {
+    const other = which === "right" ? width.left : chatEl.classList.contains("with-side") ? width.right : 0;
+    const max = Math.min(PANELS[which].max * window.innerWidth, chatEl.clientWidth - MIN_CHAT - other);
+    return Math.round(Math.max(PANELS[which].min, Math.min(w, max)));
+  };
+  for (const which of ["left", "right"]) {
+    const panel = PANELS[which];
+    width[which] = Number(prefs.get(panel.pref, panel.width)) || panel.width;
+    apply(which);
+    const handle = Object.assign(document.createElement("div"), {
+      className: `resizer resizer-${which}`, title: "Drag to resize · double-click for the usual width" });
+    chatEl.append(handle);
+    handle.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault(); // no text selection while dragging
+      handle.setPointerCapture(e.pointerId);
+      handle.classList.add("dragging");
+      document.body.classList.add("resizing");
+      const box = chatEl.getBoundingClientRect();
+      handle.onpointermove = (ev) => {
+        width[which] = fit(which, which === "left" ? ev.clientX - box.left : box.right - ev.clientX);
+        apply(which);
+      };
+      handle.onpointerup = handle.onpointercancel = () => {
+        handle.onpointermove = handle.onpointerup = handle.onpointercancel = null;
+        handle.classList.remove("dragging");
+        document.body.classList.remove("resizing");
+        prefs.set(panel.pref, width[which]);
+      };
+    };
+    handle.ondblclick = () => { width[which] = panel.width; apply(which); prefs.set(panel.pref, panel.width); };
+  }
+}
+
 async function pageChat(figureId, convId) {
   let fig, convs, conv;
   try {
@@ -935,6 +977,7 @@ async function pageChat(figureId, convId) {
 
   // Right-hand panel: Sources or Settings
   const side = $("side"), chatEl = $("chat");
+  wireResizers(chatEl);
   let sideView = null;
   let sourcesOf = null; // the answer whose sources the panel shows (it is outlined)
   const unmarkSources = () => { sourcesOf?.wrap.classList.remove("showing-sources"); sourcesOf = null; };

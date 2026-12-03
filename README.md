@@ -8,6 +8,8 @@ vector with an embedding model, and stores everything in a local database. When 
 question, the most relevant passages are retrieved and given to a language model, which
 answers in the figure's voice. Every answer shows the passages it was based on.
 
+![Chatting with Lu Xun: an answer with numbered citations of his writings, conversations on the left, options on the right](docs/images/chat-lu-xun.png)
+
 Everything (settings, database, uploaded files, conversations) lives in the `data/` folder.
 
 > The older version of HistFig is kept in the

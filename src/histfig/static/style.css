@@ -136,8 +136,22 @@ label.btn.small { font-size: .85rem; }
 .badge.processing, .badge.pending { color: var(--accent); }
 
 /* Chat layout */
-.chat { display: grid; grid-template-columns: 260px 1fr; height: 100%; min-height: 0; }
-.chat.with-side { grid-template-columns: 260px 1fr 340px; }
+/* --left-w / --right-w: panel widths, set by dragging their borders (wireResizers); min() keeps them
+   sensible when the window gets narrower */
+.chat { --left: min(var(--left-w, 260px), 40vw); --right: min(var(--right-w, 340px), 50vw);
+  position: relative; display: grid; grid-template-columns: var(--left) minmax(0, 1fr); height: 100%; min-height: 0; }
+.chat.with-side { grid-template-columns: var(--left) minmax(0, 1fr) var(--right); }
+.resizer { position: absolute; top: 0; bottom: 0; width: 9px; cursor: col-resize; z-index: 3; touch-action: none; }
+.resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 3px; background: transparent; transition: background .15s; }
+.resizer:hover::after, .resizer.dragging::after { background: var(--accent); }
+/* Each handle reaches into the chat on the left and into the panel on the right, away from the
+   scrollbar beside its border (the list's on the left, the conversation's on the right) */
+.resizer-left { left: calc(var(--left) - 2px); }
+.resizer-left::after { left: 0; }
+.resizer-right { right: calc(var(--right) - 7px); }
+.resizer-right::after { left: 1px; }
+.chat:not(.with-side) .resizer-right { display: none; }
+body.resizing { cursor: col-resize; user-select: none; }
 .sidebar, .side { background: var(--panel); overflow: auto; padding: 14px; min-height: 0; }
 .sidebar { border-right: 1px solid var(--border); }
 .side { border-left: 1px solid var(--border); }
@@ -263,6 +277,7 @@ label.check input { width: auto; margin: 3px 0 0; accent-color: var(--accent); }
 
 @media (max-width: 900px) {
   .chat, .chat.with-side { grid-template-columns: 1fr; }
+  .resizer { display: none; }
   .sidebar { display: none; }
   .sidebar.open { display: block; position: fixed; inset: 52px 0 0 0; z-index: 5; }
   .side { position: fixed; inset: 52px 0 0 auto; width: min(360px, 92vw); z-index: 5; box-shadow: -4px 0 16px rgba(0,0,0,.15); }
