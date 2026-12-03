@@ -1641,6 +1641,10 @@ async function pageSettings(notes = []) {
       if (which === "rerank") { // off: only the choice of service (the key rows hide above: no key needed)
         for (const name of ["model", "candidates"]) row(name).classList.toggle("hidden", sv === "off");
       }
+      // "Advanced" only when it has something to show (e.g. not while the chat model's key is used)
+      const advanced = form.querySelector("details.advanced");
+      advanced.classList.toggle("hidden", ![...advanced.querySelectorAll("[data-row]")]
+        .some((r) => !r.classList.contains("hidden")));
     };
     form.service.onchange = () => {
       if (which === "rerank") { // turning it on or off keeps the model; another service suggests its own
