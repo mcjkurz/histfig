@@ -185,15 +185,17 @@ def test_wizard_fresh_setup(tmp_path, monkeypatch):
         "",                          # chat service: 1 = OpenRouter (default)
         "sk-test",                   # API key
         "",                          # model is required: empty is refused...
-        "chat",                      # ...unknown model: refused, "vendor/chat" suggested...
+        "chat",                      # ...a model the service doesn't list: questioned...
+        "",                          # ...not used anyway (default no), "vendor/chat" suggested...
         "",                          # ...and Enter accepts the suggestion
         "",                          # embedding service: OpenRouter
         "",                          # same API key as chat? yes
         "qwen/qwen3-embedding-4b",   # embedding model
+        "",                          # reranker? no (the default)
         "", "",                      # chunking defaults
     ])
-    async def fake_list(base_url, api_key="", embedding=False):
-        return ["qwen/qwen3-embedding-4b"] if embedding else ["other/x", "vendor/chat"]
+    async def fake_list(base_url, api_key="", kind="chat"):
+        return ["qwen/qwen3-embedding-4b"] if kind == "embedding" else ["other/x", "vendor/chat"]
 
     monkeypatch.setattr(wizard, "fetch_models", fake_list)
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
@@ -201,6 +203,44 @@ def test_wizard_fresh_setup(tmp_path, monkeypatch):
     assert cfg.chat.base_url == "https://openrouter.ai/api/v1" and cfg.chat.model == "vendor/chat"
     assert cfg.embedding.api_key == "" and cfg.embedding_key() == "sk-test"  # shared, not copied
     assert cfg.embedding.query_prefix.startswith("Instruct:")
+    assert not cfg.rerank.enabled
+    assert load_config(tmp_path) == cfg
+
+
+def test_wizard_any_endpoint_any_model_and_a_reranker(tmp_path, monkeypatch, capsys):
+    """A local server without a key, model names it doesn't list, and a reranker elsewhere."""
+    from histfig import wizard
+
+    answers = iter([
+        "3", "http://localhost:8080/v1",  # chat: another OpenAI-compatible API, at this address
+        "",                               # no API key (a local server)
+        "my-finetune", "y",               # not in its list: use it anyway
+        "3", "http://localhost:8080/v1",  # embedding: the same server ...
+        "n", "$EMBED_KEY",                # ... with its own key, read from an environment variable
+        "my-embedder", "y",
+        "y",                              # use a reranker
+        "2", "https://api.jina.ai/v1",    # another API with /rerank
+        "jina-key",
+        "jina-reranker-v2-base-multilingual",  # listed: accepted at once
+        "", "",
+    ])
+    asked = []
+
+    async def fake_list(base_url, api_key="", kind="chat"):
+        asked.append((base_url, api_key, kind))
+        return ["jina-reranker-v2-base-multilingual"] if "jina" in base_url else ["some/other"]
+
+    monkeypatch.setattr(wizard, "fetch_models", fake_list)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    cfg = wizard.run_wizard(tmp_path)
+    assert (cfg.chat.base_url, cfg.chat.api_key, cfg.chat.api_key_env, cfg.chat.model) == \
+        ("http://localhost:8080/v1", "", "", "my-finetune")
+    assert (cfg.embedding.api_key_env, cfg.embedding.model) == ("EMBED_KEY", "my-embedder")
+    r = cfg.rerank
+    assert r.enabled and (r.provider, r.base_url, r.api_key, r.model) == \
+        ("openai_compatible", "https://api.jina.ai/v1", "jina-key", "jina-reranker-v2-base-multilingual")
+    assert asked[-1] == ("https://api.jina.ai/v1", "jina-key", "rerank")
+    assert "is not in the model list" in capsys.readouterr().out
     assert load_config(tmp_path) == cfg
 
 

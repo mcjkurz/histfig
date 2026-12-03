@@ -110,10 +110,13 @@ def _documents(db, figure_id: int) -> str:
 
 
 async def research(chat, db, fig: dict, question: str, history: list[dict], model: str,
-                   top_k: int, search: Search, max_steps: int) -> AsyncIterator[tuple[str, object]]:
+                   top_k: int, search: Search, max_steps: int,
+                   distinct: Callable[[list[dict]], list[dict]] = lambda hits: hits,
+                   ) -> AsyncIterator[tuple[str, object]]:
     """Yields ("step", text) and ("warning", text) while researching, and finally
     ("hits", passages to answer from), after at most max_steps rounds of tool calls. Raises ProviderError if the very first call
-    fails (e.g. the model can't use tools), so the caller can fall back to a simple search."""
+    fails (e.g. the model can't use tools), so the caller can fall back to a simple search.
+    distinct(hits) leaves out duplicates among the passages gathered by the different searches."""
     system = RESEARCH_PROMPT.format(name=fig["name"], description=(fig.get("description") or "").strip(),
                                     documents=_documents(db, fig["id"]), top_k=top_k)
     messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": question}]
@@ -176,6 +179,6 @@ async def research(chat, db, fig: dict, question: str, history: list[dict], mode
             break
 
     if chosen is None:  # stopped without choosing: the passages found, first found first
-        yield "hits", list(seen.values())[:top_k]
+        yield "hits", distinct(list(seen.values()))[:top_k]
     else:
-        yield "hits", [seen[i] for i in dict.fromkeys(chosen) if i in seen][:top_k]
+        yield "hits", distinct([seen[i] for i in dict.fromkeys(chosen) if i in seen])[:top_k]

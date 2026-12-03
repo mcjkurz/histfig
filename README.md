@@ -38,9 +38,12 @@ uv run histfig     # starts HistFig and opens it in your browser
 The first time, the browser opens on the **Settings** page. Choose:
 
 1. the **chat model**: OpenRouter, Ollama or another OpenAI-compatible API, its API key, and the model name;
-2. the **embedding model**: the same choices, plus sentence-transformers running inside HistFig.
+2. the **embedding model**: the same choices, plus sentence-transformers running inside HistFig;
+3. optionally a **reranker**: OpenRouter, another API with a `/rerank` endpoint, or sentence-transformers.
 
-Click **Save changes** at the bottom (model names are checked, with suggestions for typos) and **Test connections**. Then create a figure (optionally with a portrait: an image file or a link to one, which is downloaded and kept locally), upload texts, and start chatting.
+Any address and any model name can be used: a local server without an API key, a model the
+provider doesn't list. Click **Save changes** at the bottom (a name the provider doesn't list gets a
+warning with suggestions, in case it is a typo) and **Test connections**. Then create a figure (optionally with a portrait: an image file or a link to one, which is downloaded and kept locally), upload texts, and start chatting.
 
 ### Windows
 
@@ -175,6 +178,15 @@ overlap = 150
 top_k = 5                                # passages given to the model per question
 min_similarity = 0.2
 agent_steps = 5                          # agent search: rounds of looking things up
+remove_duplicates = true                 # leave out passages that repeat a better one
+duplicate_similarity = 0.95              # how similar counts as a repeat (1 = identical text only)
+
+[rerank]                                 # optional; off by default
+enabled = true
+provider = "openai_compatible"           # any API with /rerank, or "sentence_transformers"
+base_url = "https://openrouter.ai/api/v1"
+model = "qwen/qwen3-reranker-8b"         # uses the chat key when both use the same service
+candidates = 20                          # passages found by search that the reranker orders
 ```
 
 **Changing the embedding model?** Vectors from different models can't be compared, so each figure
@@ -281,6 +293,14 @@ histfig.example.org {
 - **Retrieval** is hybrid: vector similarity plus keyword search (BM25), merged with reciprocal rank
   fusion. Keywords are words (jieba segments Chinese), English words are stemmed (rivers → river),
   and pairs of neighbouring words are added, so a shared phrase counts for more.
+- **Duplicates** are left out of the results: of passages with the same text (spacing and case
+  aside), or vectors at least `duplicate_similarity` alike, only the best ranked is kept. So the same
+  book uploaded twice, say as a PDF and as a TXT, doesn't fill the results with copies. Turn it off
+  with `remove_duplicates = false` (or in Settings).
+- **Reranking** (optional, Settings → Reranker) adds a second step: a reranker model reads the
+  question together with each of the best `candidates` passages and orders them by how well they
+  answer it; the best `top_k` are used. It is more precise than search alone, and adds a few seconds
+  and a small cost per question. If the reranker fails, the search order is used, with a warning.
 - **Backups:** see below.
 
 ## Backups

@@ -37,7 +37,8 @@ def make_backup(data_dir: Path, db: Database, cfg: Config) -> Path:
             conn.backup(target)
         finally:
             target.close()
-    keyless = replace(cfg, chat=replace(cfg.chat, api_key=""), embedding=replace(cfg.embedding, api_key=""))
+    keyless = replace(cfg, chat=replace(cfg.chat, api_key=""), embedding=replace(cfg.embedding, api_key=""),
+                      rerank=replace(cfg.rerank, api_key=""))
     save_config(keyless, work)  # api_key_env (the name of a variable, not a secret) is kept
     archive = work / "histfig-backup.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
@@ -146,4 +147,5 @@ def restored_config(staging: Path, current: Config) -> Config:
 
     return replace(saved, server=current.server,
                    chat=keys_from(current.chat, saved.chat),
-                   embedding=keys_from(current.embedding, saved.embedding))
+                   embedding=keys_from(current.embedding, saved.embedding),
+                   rerank=keys_from(current.rerank, saved.rerank))

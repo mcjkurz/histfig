@@ -4,6 +4,8 @@ import json
 import re
 import time
 
+import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from histfig.server.app import create_app
@@ -442,10 +444,10 @@ def test_settings_can_be_edited_in_the_browser(cfg, tmp_path, monkeypatch):
     from histfig.config import load_config, save_config
     from histfig.server import api
 
-    async def fake_models(base_url, api_key="", embedding=False):
+    async def fake_models(base_url, api_key="", kind="chat"):
         if "down" in base_url:
             raise RuntimeError("connection refused")
-        return ["qwen/qwen3-embedding-4b"] if embedding else ["z-ai/glm-5.3-flash", "vendor/chat"]
+        return ["qwen/qwen3-embedding-4b"] if kind == "embedding" else ["z-ai/glm-5.3-flash", "vendor/chat"]
 
     monkeypatch.setattr(api, "available_models", fake_models)
     cfg.chat.api_key = "sk-old"
@@ -453,10 +455,10 @@ def test_settings_can_be_edited_in_the_browser(cfg, tmp_path, monkeypatch):
     with make_client(cfg, tmp_path) as client:
         put = lambda body: client.put("/api/settings", json=body)
 
-        # Unknown model: refused with suggestions, nothing written
+        # A model the service doesn't list: saved anyway (any name can be used), with suggestions
         r = put({"chat": {"model": "glm-5.3-flash"}})
-        assert r.status_code == 400 and "z-ai/glm-5.3-flash" in r.json()["detail"]
-        assert load_config(tmp_path).chat.model == "fake-chat"
+        assert r.status_code == 200 and "did you mean: z-ai/glm-5.3-flash" in " ".join(r.json()["warnings"])
+        assert load_config(tmp_path).chat.model == "glm-5.3-flash"
 
         # Valid model: saved to config.toml and used right away; the key is kept
         r = put({"chat": {"model": "vendor/chat", "temperature": 0.3}})
@@ -497,7 +499,7 @@ def test_models_for_conversations(cfg, tmp_path, monkeypatch):
     from histfig.config import load_config, save_config
     from histfig.server import api
 
-    async def fake_models(base_url, api_key="", embedding=False):
+    async def fake_models(base_url, api_key="", kind="chat"):
         return ["fake-chat", "cheap/one", "fancy/two"]
 
     monkeypatch.setattr(api, "available_models", fake_models)
@@ -505,16 +507,18 @@ def test_models_for_conversations(cfg, tmp_path, monkeypatch):
     chat = FakeChat()
     with make_client(cfg, tmp_path, chat=chat) as client:
         # "Browse models…" for the embedding model asks the provider's embedding list
-        async def embedding_list(base_url, api_key="", embedding=False):
-            return ["qwen/qwen3-embedding-4b"] if embedding else ["fake-chat"]
+        async def embedding_list(base_url, api_key="", kind="chat"):
+            return {"embedding": ["qwen/qwen3-embedding-4b"], "rerank": ["qwen/qwen3-reranker-8b"]}.get(kind, ["fake-chat"])
 
         monkeypatch.setattr(api, "available_models", embedding_list)
         assert client.get("/api/settings/embedding-models").json()["models"] == ["qwen/qwen3-embedding-4b"]
+        assert client.get("/api/settings/rerank-models").json()["models"] == ["qwen/qwen3-reranker-8b"]
+        assert client.get("/api/settings/chat-models").status_code == 422
         monkeypatch.setattr(api, "available_models", fake_models)
 
-        # Only real models can be added
+        # Any model can be added; one the service doesn't list gets a warning
         r = client.put("/api/settings", json={"chat": {"allowed_models": ["cheap/one", "nope"]}})
-        assert r.status_code == 400 and "nope" in r.json()["detail"]
+        assert r.status_code == 200 and "'nope' is not in the model list" in r.json()["warnings"][0]
         r = client.put("/api/settings", json={"chat": {"allowed_models": ["cheap/one", "fancy/two", "cheap/one"]}})
         assert r.status_code == 200, r.text
         assert load_config(tmp_path).chat.allowed_models == ["cheap/one", "fancy/two"]  # duplicates dropped
@@ -544,7 +548,7 @@ def test_same_key_is_the_default_and_follows_the_chat_key(cfg, tmp_path, monkeyp
     from histfig.config import load_config, save_config
     from histfig.server import api
 
-    async def fake_models(base_url, api_key="", embedding=False):
+    async def fake_models(base_url, api_key="", kind="chat"):
         return ["fake-chat", "fake-embed"]
 
     monkeypatch.setattr(api, "available_models", fake_models)
@@ -707,7 +711,7 @@ def test_backup_and_restore_elsewhere(cfg, tmp_path):
     from histfig.config import load_config, save_config
 
     home, other = tmp_path / "home", tmp_path / "codespace"
-    cfg.chat.api_key = "sk-secret"
+    cfg.chat.api_key, cfg.rerank.api_key = "sk-secret", "sk-rerank-secret"
     save_config(cfg, home)
     with make_client(cfg, home) as client:
         fid = client.post("/api/figures", json={"name": "鲁迅"}).json()["id"]
@@ -723,7 +727,8 @@ def test_backup_and_restore_elsewhere(cfg, tmp_path):
     names = zipfile.ZipFile(io.BytesIO(archive)).namelist()
     assert {"histfig.db", "config.toml"} <= set(names)
     assert any(n.startswith("uploads/") for n in names) and any(n.startswith("images/") for n in names)
-    assert b"sk-secret" not in zipfile.ZipFile(io.BytesIO(archive)).read("config.toml")  # no keys in backups
+    saved = zipfile.ZipFile(io.BytesIO(archive)).read("config.toml")
+    assert b"sk-secret" not in saved and b"sk-rerank-secret" not in saved  # no keys in backups
 
     # Another HistFig (say, a new Codespace) with its own key and an older figure
     cfg.chat.api_key = "sk-mine"
@@ -800,8 +805,8 @@ def test_settings_save_both_models_together_or_neither(cfg, tmp_path, monkeypatc
     from histfig.config import load_config, save_config
     from histfig.server import api
 
-    async def fake_models(base_url, api_key="", embedding=False):
-        return ["good/embed"] if embedding else ["fake-chat", "new/chat"]
+    async def fake_models(base_url, api_key="", kind="chat"):
+        return ["good/embed"] if kind == "embedding" else ["fake-chat", "new/chat"]
 
     monkeypatch.setattr(api, "available_models", fake_models)
     save_config(cfg, tmp_path)
@@ -809,10 +814,188 @@ def test_settings_save_both_models_together_or_neither(cfg, tmp_path, monkeypatc
         both = lambda embed: client.put("/api/settings", json={
             "chat": {"model": "new/chat"}, "embedding": {"model": embed}, "same_key_as_chat": True,
             "chunking": {"chunk_size": 800, "overlap": 100}})
-        r = both("missing/embed")
-        assert r.status_code == 400 and "missing/embed" in r.json()["detail"]
+        r = client.put("/api/settings", json={"chat": {"model": "new/chat"}, "chunking": {"chunk_size": 800, "overlap": 600}})
+        assert r.status_code == 400 and "overlap" in r.json()["detail"]
         saved = load_config(tmp_path)
         assert saved.chat.model == "fake-chat" and saved.chunking.chunk_size == 100  # nothing half-saved
         assert both("good/embed").status_code == 200
         saved = load_config(tmp_path)
         assert (saved.chat.model, saved.embedding.model, saved.chunking.chunk_size) == ("new/chat", "good/embed", 800)
+
+
+# Duplicates and reranking ---------------------------------------------------------
+
+
+def two_copies(client):
+    """A figure with the same text uploaded twice, in files that differ (so both are accepted)."""
+    fid = client.post("/api/figures", json={"name": "Lu Xun"}).json()["id"]
+    client.post(f"/api/figures/{fid}/documents", files=[
+        ("files", ("memoir.txt", RIVER.encode(), "text/plain")),
+        ("files", ("memoir copy.txt", (RIVER + "\n").encode(), "text/plain"))])
+    assert len(wait_ready(client, fid)) == 2
+    return fid
+
+
+def same_text(hits):
+    norm = [" ".join(h["text"].split()).casefold() for h in hits]
+    return len(norm) - len(set(norm))
+
+
+def test_duplicate_passages_are_left_out(cfg, tmp_path):
+    with make_client(cfg, tmp_path) as client:
+        fid = two_copies(client)
+        hits, _ = ask(client, fid, "Yangtze river boats")
+        n = client.app.state.hf.db.one("SELECT COUNT(*) AS n FROM chunks")["n"]
+        assert n > cfg.retrieval.top_k  # enough passages to fill top_k, but half of them are copies ...
+        assert 1 < len(hits) < cfg.retrieval.top_k and same_text(hits) == 0  # ... which are left out
+        assert "Yangtze" in hits[0]["text"]
+
+        # Near-duplicates too: no two passages kept are more similar than the threshold
+        index = client.app.state.hf.index.get(fid)
+        rows = [index.positions[h["chunk_id"]] for h in hits]
+        sims = index.vectors[rows] @ index.vectors[rows].T
+        assert (sims[~np.eye(len(rows), dtype=bool)] < cfg.retrieval.duplicate_similarity).all()
+
+        # It can be turned off: then the copies come back
+        r = client.put("/api/settings", json={"retrieval": {"remove_duplicates": False}})
+        assert r.status_code == 200 and not r.json()["config"]["retrieval"]["remove_duplicates"]
+        hits, _ = ask(client, fid, "Yangtze river boats")
+        assert len(hits) == cfg.retrieval.top_k and same_text(hits) > 0
+
+
+def test_agent_search_leaves_out_duplicates_found_by_different_searches(cfg, tmp_path):
+    chat = FakeChat()
+    with make_client(cfg, tmp_path, chat=chat) as client:
+        fid = two_copies(client)
+        a, b = client.app.state.hf.db.all(
+            "SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id "
+            "WHERE c.idx = 0 ORDER BY d.filename")
+        chat.script = [{"tool_calls": [call("read_around", passage=f"P{a['id']}"),
+                                       call("read_around", passage=f"P{b['id']}")]},
+                       {"tool_calls": [call("finish", passages=[f"P{b['id']}", f"P{a['id']}"])]}]
+        _, events = agent_ask(client, fid, "Where did you grow up?")
+        sources = next(e["sources"] for e in events if e["type"] == "sources")
+        assert [h["chunk_id"] for h in sources] == [b["id"]]  # the first chosen of the two copies
+
+
+class FakeReranker:
+    """Scores passages about mountains highest; or fails, to test the fallback."""
+
+    def __init__(self, fail=False):
+        self.fail, self.calls, self.key = fail, [], None
+
+    async def rerank(self, query, texts):
+        self.calls.append(texts)
+        if self.fail:
+            from histfig.providers.chat import ProviderError
+            raise ProviderError("HTTP 503: busy")
+        return [1.0 if "Mountains" in t else 0.1 for t in texts]
+
+
+def test_reranker_orders_the_candidates_and_search_survives_its_failure(cfg, tmp_path):
+    cfg.rerank.enabled, cfg.rerank.candidates = True, 10
+    reranker = FakeReranker()
+    with TestClient(create_app(cfg, tmp_path, FakeEmbedder(), FakeChat(), prefetch_models=False,
+                               reranker=reranker)) as client:
+        fid = two_copies(client)
+        cid = client.post(f"/api/figures/{fid}/conversations", json={}).json()["id"]
+        events = sse_events(client.post(f"/api/conversations/{cid}/messages",
+                                        json={"content": "Yangtze river boats", "top_k": 2}).text)
+        hits = next(e["sources"] for e in events if e["type"] == "sources")
+        assert len(reranker.calls[-1]) > 2  # more candidates than are used ...
+        assert len(hits) == 2 and "Mountains" in hits[0]["text"] and hits[0]["rerank"] == 1.0  # ... re-ordered
+        assert same_text(hits) == 0  # duplicates were left out before reranking
+
+        reranker.fail = True
+        hits, warnings = ask(client, fid, "Yangtze river boats")
+        assert hits and "Yangtze" in hits[0]["text"] and hits[0]["rerank"] is None  # search order
+        assert any("Reranking failed (HTTP 503: busy)" in w for w in warnings)
+
+
+def test_reranker_settings(cfg, tmp_path, monkeypatch):
+    from histfig.config import load_config, save_config
+    from histfig.providers.rerank import CrossEncoderReranker, HTTPReranker
+    from histfig.server import api
+
+    async def fake_models(base_url, api_key="", kind="chat"):
+        return ["fake-chat", "fake-embed"]
+
+    monkeypatch.setattr(api, "available_models", fake_models)
+    cfg.chat.api_key = "sk-chat"
+    save_config(cfg, tmp_path)
+    with make_client(cfg, tmp_path) as client:
+        s = client.get("/api/settings").json()
+        assert not s["config"]["rerank"]["enabled"] and s["rerank_same_key"]
+        assert s["config"]["rerank"]["model"] == "qwen/qwen3-reranker-8b"
+
+        r = client.put("/api/settings", json={"rerank": {"enabled": True, "candidates": 15},
+                                              "rerank_same_key_as_chat": True})
+        assert r.status_code == 200, r.text
+        assert "rerank model 'qwen/qwen3-reranker-8b' is not in the model list" in r.json()["warnings"][0]  # fake list
+        saved = load_config(tmp_path)
+        assert saved.rerank.enabled and saved.rerank.candidates == 15 and saved.rerank_key() == "sk-chat"
+        state = client.app.state.hf
+        assert isinstance(state.reranker, HTTPReranker) and state.reranker.key() == "sk-chat"
+
+        client.put("/api/settings", json={"rerank": {"api_key": "sk-rerank-own"}})
+        s = client.get("/api/settings").json()
+        assert not s["rerank_same_key"] and "sk-rerank-own" not in json.dumps(s)  # masked
+        assert state.reranker.key() == "sk-rerank-own"
+
+        client.put("/api/settings", json={"rerank": {"provider": "sentence_transformers", "model": "BAAI/bge-reranker-v2-m3"}})
+        assert isinstance(state.reranker, CrossEncoderReranker)
+
+        assert client.put("/api/settings", json={"rerank": {"candidates": 0}}).status_code == 400
+        assert client.put("/api/settings", json={"rerank": {"model": ""}}).status_code == 400  # on, but no model
+        assert client.put("/api/settings", json={"rerank": {"enabled": False}}).status_code == 200
+        assert not load_config(tmp_path).rerank.enabled
+        assert load_config(tmp_path).rerank.model == "BAAI/bge-reranker-v2-m3"  # kept while off
+        assert client.put("/api/settings", json={"retrieval": {"duplicate_similarity": 0.3}}).status_code == 400
+
+
+def test_rerank_requests_and_replies():
+    import asyncio
+
+    import httpx
+
+    from histfig.config import Config
+    from histfig.providers.chat import ProviderError
+    from histfig.providers.rerank import check_reranker, make_reranker
+
+    cfg = Config()
+    cfg.chat.api_key = "sk-chat"
+    seen = []
+    reply = {}
+
+    def handler(request):
+        seen.append((str(request.url), request.headers.get("authorization"), json.loads(request.content)))
+        return httpx.Response(reply.get("status", 200), json=reply.get("body"))
+
+    real = httpx.AsyncClient
+    httpx.AsyncClient = lambda **kw: real(transport=httpx.MockTransport(handler), **kw)
+    try:
+        reranker = make_reranker(cfg.rerank, key=cfg.rerank_key)
+        # results come best first; scores are given back in the order of the passages sent
+        reply["body"] = {"results": [{"index": 2, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.2}]}
+        scores = asyncio.run(reranker.rerank("q", ["a", "b", "c"]))
+        assert scores == [0.2, float("-inf"), 0.9]  # one left out of the reply goes last
+        url, auth, body = seen[-1]
+        assert url == "https://openrouter.ai/api/v1/rerank" and auth == "Bearer sk-chat"
+        assert body == {"model": "qwen/qwen3-reranker-8b", "query": "q", "documents": ["a", "b", "c"], "top_n": 3}
+
+        reply["body"] = {"results": [{"index": 0, "relevance_score": 0.95}, {"index": 1, "relevance_score": 0.01}]}
+        assert "0.95" in asyncio.run(check_reranker(reranker))
+        reply["body"] = {"results": [{"index": 0, "relevance_score": 0.01}, {"index": 1, "relevance_score": 0.95}]}
+        with pytest.raises(ProviderError, match="unrelated passage first"):
+            asyncio.run(check_reranker(reranker))
+
+        reply.update(status=400, body={"error": {"message": "No such model"}})
+        n = len(seen)
+        with pytest.raises(ProviderError, match="HTTP 400: No such model"):
+            asyncio.run(reranker.rerank("q", ["a", "b"]))
+        assert len(seen) == n + 1  # not retried
+        reply.update(status=200, body={"data": []})
+        with pytest.raises(ProviderError, match="Unexpected reply"):
+            asyncio.run(reranker.rerank("q", ["a", "b"]))
+    finally:
+        httpx.AsyncClient = real

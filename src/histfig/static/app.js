@@ -692,7 +692,8 @@ async function pageFigure(id) {
    comes from, how it was found, and the text (shortened until opened). */
 function hitHtml(h, i) {
   const n = i + 1;
-  const scores = [h.similarity == null ? "" : `similarity ${h.similarity.toFixed(2)}`,
+  const scores = [h.rerank == null ? "" : `relevance ${h.rerank.toFixed(2)}`,
+    h.similarity == null ? "" : `similarity ${h.similarity.toFixed(2)}`,
     h.bm25 ? `keywords ${h.bm25.toFixed(1)}` : ""].filter(Boolean).join(" · ");
   return `<div class="source" data-n="${n}">
     <div class="source-head"><span class="source-n">${n}</span>
@@ -1294,14 +1295,21 @@ async function pageSettings(notes = []) {
   const c = s.config;
   const CHAT_SERVICES = [["openrouter", "OpenRouter"], ["ollama", "Ollama (runs on this computer)"],
     ["other", "Other OpenAI-compatible API"]];
-  const SERVICES = { chat: CHAT_SERVICES, embedding: [...CHAT_SERVICES, ["local", "sentence-transformers (inside HistFig)"]] };
+  const SERVICES = { chat: CHAT_SERVICES, embedding: [...CHAT_SERVICES, ["local", "sentence-transformers (inside HistFig)"]],
+    rerank: [["off", "Off — use the search order"], ["openrouter", "OpenRouter"],
+      ["other", "Other API with /rerank (Cohere, Jina, vLLM, …)"], ["local", "sentence-transformers (inside HistFig)"]] };
+  const DEFAULT_RERANKER = "qwen/qwen3-reranker-8b";
   const OLLAMA_HINT = "Browse shows the models installed in Ollama; “ollama pull <name>” adds more.";
   const MODEL_HINT = { // only where "Browse models…" needs a word of explanation
     ollama: { chat: OLLAMA_HINT, embedding: OLLAMA_HINT },
-    local: { embedding: "Type a Hugging Face model name, e.g. owner/model-name. Needs “uv sync --extra local”." },
+    local: { embedding: "Type a Hugging Face model name, e.g. owner/model-name. Needs “uv sync --extra local”.",
+      rerank: "A Hugging Face cross-encoder, e.g. BAAI/bge-reranker-v2-m3. Needs “uv sync --extra local”." },
+    openrouter: { rerank: "e.g. qwen/qwen3-reranker-8b or cohere/rerank-v3.5 (see openrouter.ai/models)." },
   };
   const serviceOf = (sec) => sec.provider === "ollama" ? "ollama" : sec.provider === "sentence_transformers" ? "local"
     : sec.base_url.replace(/\/+$/, "") === s.urls.openrouter ? "openrouter" : "other";
+  // The reranker's card also offers "off"; its other fields are kept while it is off
+  const serviceIn = (which, sec) => which === "rerank" && !sec.enabled ? "off" : serviceOf(sec);
   const frow = (name, label, field, helpText = "") =>
     `<div class="frow" data-row="${name}"><label>${label}${helpText ? help(helpText) : ""}</label><div>${field}</div></div>`;
   const keyPlaceholder = (sec) => sec.api_key ? `Saved (${sec.api_key}) — type to replace`
@@ -1314,14 +1322,14 @@ async function pageSettings(notes = []) {
         <button type="button" class="btn small" data-test="${which}">Test</button></div>
       <div class="form-grid">
         ${frow("service", "Service", `<select name="service">${SERVICES[which].map(([v, l]) =>
-          `<option value="${v}" ${serviceOf(sec) === v ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
+          `<option value="${v}" ${serviceIn(which, sec) === v ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
         ${frow("base_url", "Address", `<input name="base_url" value="${esc(serviceOf(sec) === "other" ? sec.base_url : "")}"
           placeholder="https://…/v1" spellcheck="false">`, "The API's base address, usually ending in /v1.")}
-        ${which === "embedding" ? frow("same_key", "", `<label class="check plain"><input type="checkbox" name="same_key"
-          ${s.same_key ? "checked" : ""}> Use the same API key as the chat model</label>`) : ""}
+        ${which !== "chat" ? frow("same_key", "", `<label class="check plain"><input type="checkbox" name="same_key"
+          ${(which === "rerank" ? s.rerank_same_key : s.same_key) ? "checked" : ""}> Use the same API key as the chat model</label>`) : ""}
         ${frow("api_key", "API key", `<input name="api_key" type="password" placeholder="${esc(keyPlaceholder(sec))}"
           spellcheck="false">`, "Stored only on this computer, in the config file.")}
-        ${which === "embedding" ? frow("model", "Model", `<input name="model" value="${esc(sec.model)}" placeholder="Model name" spellcheck="false" required>
+        ${which !== "chat" ? frow("model", "Model", `<input name="model" value="${esc(sec.model)}" placeholder="Model name" spellcheck="false">
           <div class="hint" data-hint></div>
           <button type="button" class="btn small" data-browse>Browse models…</button>
           <div class="model-browser hidden">
@@ -1374,6 +1382,9 @@ async function pageSettings(notes = []) {
           "Text some models expect before each question. Filled in automatically for known models.") +
         frow("document_prefix", "Document prefix", `<textarea name="document_prefix" rows="2" spellcheck="false">${esc(c.embedding.document_prefix)}</textarea>`,
           "Text some models expect before each passage. Changing it requires rebuilding figures."))}
+      ${modelForm("rerank", `Reranker ${help("Optional. Search finds candidate passages; a reranker then reads the question with each of them and puts the ones that answer it best first. More accurate, and a little slower and costlier per question.")}`, c.rerank,
+        frow("candidates", "Candidates reranked", `<input name="candidates" type="number" min="1" max="100" value="${c.rerank.candidates}">`,
+          "How many passages found by search the reranker orders; the best of them (Passages per question) are given to the model."))}
       <div class="card settings-card">
         <div class="row card-head"><h2>Prompts</h2>${help(
           "General prompts work for every figure. The default one is used unless a figure or a conversation picks another. Figures can also have their own prompts (on the figure's page).")}
@@ -1394,6 +1405,11 @@ async function pageSettings(notes = []) {
             "How many passages each search method (meaning and keywords) proposes before they are combined.")}
           ${frow("min_similarity", "Minimum similarity", `<input name="min_similarity" type="number" min="0" max="1" step="0.05" value="${r.min_similarity}">`,
             "Passages less similar than this (0–1) are left out, unless they also match keywords.")}
+          ${frow("remove_duplicates", "Duplicates", `<label class="check plain"><input type="checkbox" name="remove_duplicates"
+            ${r.remove_duplicates ? "checked" : ""}> Leave out duplicate passages</label>`,
+            "Of passages that repeat each other, e.g. the same text uploaded twice in different files, only the best one is used.")}
+          ${frow("duplicate_similarity", "Duplicate similarity", `<input name="duplicate_similarity" type="number" min="0.5" max="1" step="0.01" value="${r.duplicate_similarity}">`,
+            "How similar (0.5–1) a passage must be to a better one to count as a duplicate. 1 = only passages with identical text.")}
           ${frow("agent_steps", "Agent search steps", `<input name="agent_steps" type="number" min="1" max="20" value="${r.agent_steps}">`,
             "With agent search, how many rounds of looking things up the model may do before it answers. More can find more, but is slower.")}
         </div>
@@ -1428,7 +1444,7 @@ async function pageSettings(notes = []) {
 
   // ----- unsaved changes: one Save for all cards (each card puts its part of the request in
   //       builders); Test, which uses the saved settings, waits until they are saved
-  const CARD_NAMES = { chat: "Chat model", embedding: "Embedding model", passages: "Passages & retrieval" };
+  const CARD_NAMES = { chat: "Chat model", embedding: "Embedding model", rerank: "Reranker", passages: "Passages & retrieval" };
   const dirty = new Set(), builders = {};
   hasUnsavedChanges = () => dirty.size > 0;
   let testing = false;
@@ -1436,12 +1452,13 @@ async function pageSettings(notes = []) {
     const all = document.getElementById("test-all");
     if (!all) return; // left the page
     let anyUnsaved = false;
-    for (const which of ["chat", "embedding"]) {
-      const unsaved = dirty.has(which);
+    for (const which of ["chat", "embedding", "rerank"]) {
+      const unsaved = dirty.has(which), off = which === "rerank" && !c.rerank.enabled;
       anyUnsaved ||= unsaved;
       const b = app.querySelector(`[data-test="${which}"]`);
-      b.disabled = testing || unsaved;
-      b.title = unsaved ? "Save your changes first: the test uses the saved settings" : "Send one small request to this model";
+      b.disabled = testing || unsaved || off;
+      b.title = unsaved ? "Save your changes first: the test uses the saved settings"
+        : off ? "The reranker is off" : "Send one small request to this model";
     }
     all.disabled = testing || anyUnsaved;
     all.title = anyUnsaved ? "Save your changes first: the tests use the saved settings" : "";
@@ -1587,12 +1604,13 @@ async function pageSettings(notes = []) {
     renderTags();
   }
 
-  // ----- embedding "Model": one model; "Browse models…" fills in the field
-  let resetEmbeddingBrowser = () => {};
-  function wireEmbeddingModel(form, initialService) {
-    const browse = modelBrowser(form.querySelector('[data-row="model"]'), form, initialService, {
+  // ----- embedding and reranker "Model": one model; "Browse models…" fills in the field
+  //       (the list is of the saved service: the reranker's also while it is off)
+  const resetBrowser = {};
+  function wireOneModel(which, form, savedService) {
+    const browse = modelBrowser(form.querySelector('[data-row="model"]'), form, savedService, {
       load: async () => {
-        const r = await api("/settings/embedding-models");
+        const r = await api(`/settings/${which}-models`);
         if (!r.models.length && r.error) throw new Error(r.error);
         return r.models;
       },
@@ -1600,11 +1618,11 @@ async function pageSettings(notes = []) {
       pick: (m) => { form.model.value = m; },
       keepOpen: false, pickLabel: "Use",
     });
-    resetEmbeddingBrowser = browse.reset;
+    resetBrowser[which] = browse.reset;
   }
 
   // ----- model forms: show the right fields for the chosen service; Save when something changed
-  for (const which of ["chat", "embedding"]) {
+  for (const which of ["chat", "embedding", "rerank"]) {
     const form = app.querySelector(`form[data-section="${which}"]`);
     const initialService = form.service.value;
     const row = (name) => form.querySelector(`[data-row="${name}"]`);
@@ -1612,7 +1630,7 @@ async function pageSettings(notes = []) {
       const sv = form.service.value;
       const needsKey = sv === "openrouter" || sv === "other";
       const chatForm = app.querySelector('form[data-section="chat"]');
-      const sameAvailable = which === "embedding" && needsKey && sv === chatForm.service.value &&
+      const sameAvailable = which !== "chat" && needsKey && sv === chatForm.service.value &&
         (sv !== "other" || form.base_url.value.trim() === chatForm.base_url.value.trim());
       row("base_url").classList.toggle("hidden", sv !== "other");
       row("same_key")?.classList.toggle("hidden", !sameAvailable);
@@ -1620,16 +1638,27 @@ async function pageSettings(notes = []) {
       row("api_key").classList.toggle("hidden", !needsKey || shared);
       row("api_key_env").classList.toggle("hidden", !needsKey || shared);
       form.querySelector("[data-hint]").textContent = MODEL_HINT[sv]?.[which] || "";
+      if (which === "rerank") { // off: only the choice of service (the key rows hide above: no key needed)
+        for (const name of ["model", "candidates"]) row(name).classList.toggle("hidden", sv === "off");
+      }
     };
     form.service.onchange = () => {
-      if (form.service.value !== initialService) {
+      if (which === "rerank") { // turning it on or off keeps the model; another service suggests its own
+        const saved = serviceOf(c.rerank), sv = form.service.value;
+        if (sv !== "off") {
+          form.model.value = sv === saved ? c.rerank.model : sv === "openrouter" ? DEFAULT_RERANKER : "";
+          form.base_url.value = sv === saved && sv === "other" ? c.rerank.base_url : "";
+          resetBrowser.rerank();
+        }
+      } else if (form.service.value !== initialService) {
         if (form.model) form.model.value = "";
         form.base_url.value = "";
-        if (which === "chat") resetChatModels(); else resetEmbeddingBrowser(); // models belong to a service
+        if (which === "chat") resetChatModels(); else resetBrowser.embedding(); // models belong to a service
       }
       sync();
     };
-    if (which === "chat") wireChatModels(form, initialService); else wireEmbeddingModel(form, initialService);
+    if (which === "chat") wireChatModels(form, initialService);
+    else wireOneModel(which, form, which === "rerank" ? serviceOf(c.rerank) : initialService);
     form.oninput = form.onchange = (e) => {
       if (e.target.classList.contains("model-filter") || e.target.classList.contains("model-type")) return; // not a change yet
       if (e.target.name === "same_key" || e.target.name === "base_url") sync();
@@ -1640,23 +1669,31 @@ async function pageSettings(notes = []) {
     builders[which] = () => {
       if (which === "chat") addTyped(); // a typed name counts even if "Add" wasn't clicked
       const sv = form.service.value;
+      if (sv === "off") return { rerank: { enabled: false } };
       const section = {
         provider: sv === "ollama" ? "ollama" : sv === "local" ? "sentence_transformers" : "openai_compatible",
         base_url: sv === "openrouter" ? s.urls.openrouter : sv === "ollama" ? s.urls.ollama : sv === "local" ? "" : form.base_url.value.trim(),
         model: which === "chat" ? defaultModel : form.model.value.trim(),
       };
-      if (!section.model) throw new Error(which === "chat" ? "Add at least one chat model." : "Enter an embedding model.");
-      const shared = which === "embedding" && !row("same_key").classList.contains("hidden") && form.same_key.checked;
+      if (!section.model) throw new Error(which === "chat" ? "Add at least one chat model."
+        : which === "rerank" ? "Enter a reranker model." : "Enter an embedding model.");
+      const shared = which !== "chat" && !row("same_key").classList.contains("hidden") && form.same_key.checked;
+      const keySaved = which === "rerank" ? serviceOf(c.rerank) : initialService; // (the reranker's may be off)
       if (!shared) {
         const key = form.api_key.value.trim(), env = form.api_key_env.value.trim();
         if (key) { section.api_key = key; section.api_key_env = ""; }
         else section.api_key_env = env;
-        if (sv !== initialService && !key) section.api_key = ""; // a different service never inherits the old key
+        if (sv !== keySaved && !key) section.api_key = ""; // a different service never inherits the old key
       }
       if (which === "chat") {
         section.temperature = Number(form.temperature.value);
         section.history_messages = Number(form.history_messages.value);
         section.allowed_models = chatModels.filter((m) => m !== defaultModel);
+      }
+      else if (which === "rerank") {
+        section.enabled = true;
+        section.candidates = Number(form.candidates.value);
+        return { rerank: section, rerank_same_key_as_chat: shared };
       }
       else {
         section.batch_size = Number(form.batch_size.value);
@@ -1669,13 +1706,18 @@ async function pageSettings(notes = []) {
 
   // ----- passages & retrieval
   const pform = app.querySelector('form[data-section="passages"]');
-  pform.oninput = () => markDirty(pform);
+  const syncDuplicates = () => pform.querySelector('[data-row="duplicate_similarity"]')
+    .classList.toggle("hidden", !pform.remove_duplicates.checked);
+  syncDuplicates();
+  pform.oninput = () => { syncDuplicates(); markDirty(pform); };
   pform.onsubmit = (e) => { e.preventDefault(); saveAll(); };
   builders.passages = () => {
     const n = (name) => Number(pform[name].value);
     return {
       chunking: { chunk_size: n("chunk_size"), overlap: n("overlap") },
-      retrieval: { top_k: n("top_k"), candidates: n("candidates"), min_similarity: n("min_similarity"), agent_steps: n("agent_steps") },
+      retrieval: { top_k: n("top_k"), candidates: n("candidates"), min_similarity: n("min_similarity"),
+        remove_duplicates: pform.remove_duplicates.checked, duplicate_similarity: n("duplicate_similarity"),
+        agent_steps: n("agent_steps") },
     };
   };
 
@@ -1783,12 +1825,12 @@ async function pageSettings(notes = []) {
   };
   document.querySelectorAll("[data-test]").forEach((b) => (b.onclick = () => locked(() => runTest(b.dataset.test))));
   document.getElementById("test-all").onclick = () => locked(async () => {
-    for (const which of ["chat", "embedding"]) {
-      document.getElementById(`status-${which}`).className = "status-pill";
-      document.getElementById(`status-${which}`).textContent = "Waiting…";
+    const which = ["chat", "embedding", ...(c.rerank.enabled ? ["rerank"] : [])];
+    for (const w of which) {
+      document.getElementById(`status-${w}`).className = "status-pill";
+      document.getElementById(`status-${w}`).textContent = "Waiting…";
     }
-    await runTest("chat");
-    await runTest("embedding");
+    for (const w of which) await runTest(w);
   });
   updateTestButtons();
 }

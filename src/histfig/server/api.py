@@ -30,6 +30,7 @@ from histfig.ingest.jobs import document_file
 from histfig.providers.chat import (ProviderError, available_models, check_chat, model_available, similar,
                                     strip_thinking)
 from histfig.providers.embed import check_embedder
+from histfig.providers.rerank import check_reranker
 from histfig.server.app import AppState
 from histfig.server.public import current_visitor, editable
 
@@ -379,7 +380,8 @@ async def rebuild_all_figures(s: AppState = Depends(S)):
 
 
 async def retrieve(s: AppState, fig: dict, query: str, top_k: int | None = None):
-    """Hybrid search for a figure. Returns (hits as dicts, warning or None)."""
+    """Hybrid search for a figure, then (if turned on) the reranker re-orders the best
+    candidates. Returns (hits as dicts, warning or None)."""
     warning = None
     qvec = None
     if fig["embed_model"] and fig["embed_model"] != s.embedder.model_id:
@@ -397,8 +399,21 @@ async def retrieve(s: AppState, fig: dict, query: str, top_k: int | None = None)
                            f"documents have {fig['embed_dim']}; using keyword search only. "
                            "Use “Rebuild index” on the figure's page to fix this.")
                 qvec = None
-    hits = s.index.search(fig["id"], query, qvec, s.cfg.retrieval, top_k)
-    return [h.to_dict() for h in hits], warning
+    top_k = top_k or s.cfg.retrieval.top_k
+    rr = s.cfg.rerank
+    hits = s.index.search(fig["id"], query, qvec, s.cfg.retrieval, max(top_k, rr.candidates) if rr.enabled else top_k)
+    if rr.enabled and len(hits) > 1:
+        try:
+            scores = await s.reranker.rerank(query, [h.text for h in hits])
+        except Exception as e:
+            log.warning("Reranking failed: %s", e)
+            warning = " ".join(filter(None, [warning, f"Reranking failed ({str(e)[:200]}); "
+                                                      "passages are in search order."]))
+        else:
+            for h, score in zip(hits, scores):
+                h.rerank = score
+            hits.sort(key=lambda h: h.rerank, reverse=True)  # stable: ties keep the search order
+    return [h.to_dict() for h in hits[:top_k]], warning
 
 
 # Conversations -------------------------------------------------------------
@@ -538,7 +553,8 @@ async def send_message(conv_id: int, body: MessageIn, request: Request, s: AppSt
                     found = agent.research(
                         s.chat, s.db, fig, body.content, [prompts.history_message(m) for m in history],
                         model, body.top_k or s.cfg.retrieval.top_k, lambda q, k: retrieve(s, fig, q, k),
-                        max_steps=s.cfg.retrieval.agent_steps)
+                        max_steps=s.cfg.retrieval.agent_steps,
+                        distinct=lambda found: s.index.drop_duplicates(fig["id"], found, s.cfg.retrieval))
                     async for kind, value in found:
                         if kind == "step":
                             steps.append(value)
@@ -735,9 +751,10 @@ def _mask(key: str) -> str:
 @router.get("/settings", dependencies=EDIT)
 def get_settings(s: AppState = Depends(S)):
     cfg = asdict(s.cfg)
-    for section in ("chat", "embedding"):
+    keys = {"chat": s.cfg.chat.resolved_key, "embedding": s.cfg.embedding_key, "rerank": s.cfg.rerank_key}
+    for section, key in keys.items():
         cfg[section]["api_key"] = _mask(cfg[section]["api_key"])
-        cfg[section]["key_available"] = bool(s.cfg.chat.resolved_key() if section == "chat" else s.cfg.embedding_key())
+        cfg[section]["key_available"] = bool(key())
     usage = s.db.one("SELECT COALESCE(SUM(embed_tokens_total), 0) AS tokens, "
                      "COALESCE(SUM(embed_cost_total), 0) AS cost FROM figures")
     emb = s.cfg.embedding
@@ -748,33 +765,38 @@ def get_settings(s: AppState = Depends(S)):
             "embedding_usage": usage, "problems": s.cfg.validate(),
             # Ticked = the embedding model has no key of its own and uses the chat model's key
             "same_key": not (emb.api_key or emb.api_key_env),
+            "rerank_same_key": not (s.cfg.rerank.api_key or s.cfg.rerank.api_key_env),
             "figures": figures,  # with documents; outdated = embedded with another model
             "urls": {"openrouter": OPENROUTER_URL, "ollama": OLLAMA_URL}}
 
 
 class SettingsIn(BaseModel):
     """What the Settings page changed: only the sections (and fields) sent are changed.
-    In chat/embedding, a missing api_key means "keep the saved key"."""
+    In chat/embedding/rerank, a missing api_key means "keep the saved key"."""
 
     chat: dict | None = None
     embedding: dict | None = None
+    rerank: dict | None = None
     chunking: dict | None = None
     retrieval: dict | None = None
     same_key_as_chat: bool = False  # the embedding model has no key of its own: it uses the chat model's
+    rerank_same_key_as_chat: bool = False  # the same, for the reranker
 
     def changes(self) -> dict:
-        return self.model_dump(exclude_none=True, exclude={"same_key_as_chat"})
+        return self.model_dump(exclude_none=True, exclude={"same_key_as_chat", "rerank_same_key_as_chat"})
 
     def sections(self) -> set[str]:
-        return set(self.changes()) | ({"embedding"} if self.same_key_as_chat else set())
+        return set(self.changes()) | ({"embedding"} if self.same_key_as_chat else set()) \
+            | ({"rerank"} if self.rerank_same_key_as_chat else set())
 
 
 @router.put("/settings", dependencies=EDIT)
 async def save_settings(body: SettingsIn, s: AppState = Depends(S)):
     """Save the Settings page, in four steps: apply the changes to a copy of the settings,
-    check the values, check the model names with their services, then write config.toml and
-    use it at once. If any check fails, nothing is written (the page saves everything in
-    one request, so it is all or nothing)."""
+    check the values, look up the model names with their services (a name a service doesn't
+    list is only a warning: any name can be used), then write config.toml and use it at once.
+    If a value is refused, nothing is written (the page saves everything in one request, so it
+    is all or nothing)."""
     old = s.cfg
     new = _with_changes(old, body)
     problems = [p for p in new.validate() if p.split(".")[0] in body.sections()]
@@ -797,6 +819,8 @@ def _with_changes(old: Config, body: SettingsIn) -> Config:
         raise HTTPException(400, f"Invalid value: {e}") from e
     if body.same_key_as_chat:  # resolved when used (Config.embedding_key), so it never goes stale
         new.embedding.api_key, new.embedding.api_key_env = "", ""
+    if body.rerank_same_key_as_chat:
+        new.rerank.api_key, new.rerank.api_key_env = "", ""
     old_prefixes = (old.embedding.query_prefix, old.embedding.document_prefix)
     if new.embedding.model != old.embedding.model and \
             (new.embedding.query_prefix, new.embedding.document_prefix) == old_prefixes:
@@ -806,43 +830,46 @@ def _with_changes(old: Config, body: SettingsIn) -> Config:
 
 
 async def _check_model_names(new: Config, old: Config, sections: set[str]) -> list[str]:
-    """Every model name must be one its service offers. Checked only for a section that was
-    sent and whose service, key or models changed. Raises 400 for a name that isn't offered;
-    returns warnings when a service can't be asked (then it is saved without checking)."""
+    """Warnings for model names that their service doesn't list (probably a typo, but any name
+    is allowed: lists can be incomplete), or when the list can't be fetched. Looked up only for
+    a section that was sent and whose service, key or models changed."""
 
     def what(cfg: Config) -> dict:  # section: (provider, base_url, key, model names)
         return {"chat": (cfg.chat.provider, cfg.chat.base_url, cfg.chat.resolved_key(),
                          [cfg.chat.model, *cfg.chat.allowed_models]),
                 "embedding": (cfg.embedding.provider, cfg.embedding.base_url, cfg.embedding_key(),
-                              [cfg.embedding.model])}
+                              [cfg.embedding.model]),
+                "rerank": (cfg.rerank.provider, cfg.rerank.base_url, cfg.rerank_key(),
+                           [cfg.rerank.model if cfg.rerank.enabled else ""])}
 
     now_, before, warnings = what(new), what(old), []
-    for section in ("chat", "embedding"):
+    for section in ("chat", "embedding", "rerank"):
         provider, base_url, key, names = now_[section]
         if section not in sections or now_[section] == before[section] or not names[0] \
                 or provider == "sentence_transformers":  # (no list to check against)
             continue
         try:
-            offered = await available_models(base_url, key, embedding=section == "embedding")
+            offered = await available_models(base_url, key, kind=section)
         except Exception as e:
-            warnings.append(f"Could not check the {section} model list ({e}); saved without checking.")
+            warnings.append(f"Could not get the {section} model list ({e}); the name was not checked.")
             continue
         for name in names:
             if offered and not model_available(name, offered):
                 close = similar(name, offered)
-                raise HTTPException(400, f"The {section} model '{name}' is not available at {base_url}."
-                                         + (f" Did you mean: {', '.join(close)}?" if close else ""))
+                warnings.append(f"The {section} model '{name}' is not in the model list of {base_url}"
+                                + (f" (did you mean: {', '.join(close)}?)" if close else "")
+                                + ". Saved anyway: use Test to check that it works.")
     return warnings
 
 
-@router.get("/settings/embedding-models", dependencies=EDIT)
-async def embedding_models(s: AppState = Depends(S)):
-    """The embedding models the configured provider offers (for "Browse models…")."""
-    e = s.cfg.embedding
-    if e.provider == "sentence_transformers":
+@router.get("/settings/{kind}-models", dependencies=EDIT)
+async def section_models(kind: Literal["embedding", "rerank"], s: AppState = Depends(S)):
+    """The embedding or reranker models the saved provider offers (for "Browse models…")."""
+    section, key = (s.cfg.embedding, s.cfg.embedding_key) if kind == "embedding" else (s.cfg.rerank, s.cfg.rerank_key)
+    if section.provider == "sentence_transformers":
         return {"models": [], "error": "sentence-transformers has no model list; type a Hugging Face model name"}
     try:
-        return {"models": await available_models(e.base_url, s.cfg.embedding_key(), embedding=True)}
+        return {"models": await available_models(section.base_url, key(), kind=kind)}
     except Exception as ex:
         return {"models": [], "error": str(ex)}
 
@@ -892,10 +919,11 @@ async def get_models(s: AppState = Depends(S)):
 
 @router.post("/settings/test/{which}", dependencies=EDIT)
 async def test_settings(which: str, s: AppState = Depends(S)):
-    """Send one tiny request to the chat or the embedding model."""
-    checks = {"chat": lambda: check_chat(s.chat), "embedding": lambda: check_embedder(s.embedder)}
+    """Send one tiny request to the chat model, the embedding model or the reranker."""
+    checks = {"chat": lambda: check_chat(s.chat), "embedding": lambda: check_embedder(s.embedder),
+              "rerank": lambda: check_reranker(s.reranker)}
     if which not in checks:
-        raise HTTPException(404, "Unknown test (use chat or embedding)")
+        raise HTTPException(404, "Unknown test (use chat, embedding or rerank)")
     try:
         return {"ok": True, "detail": await checks[which]()}
     except Exception as e:

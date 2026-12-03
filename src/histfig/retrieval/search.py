@@ -2,13 +2,18 @@
 
 Each figure's index (vector matrix + BM25) is built from SQLite on first use and
 cached in memory until that figure's documents change.
+
+Duplicates (the same text uploaded twice, e.g. as a PDF and as a TXT) are left out: of passages
+with the same text, or with nearly the same vector, only the best ranked one is kept.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import threading
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -23,6 +28,17 @@ class FigureIndex:
     chunk_ids: np.ndarray  # (n,)
     vectors: np.ndarray | None  # (n, dim) or None if any chunk lacks a vector
     bm25: BM25 | None
+    fingerprints: list[int] = field(default_factory=list)  # (n,) hash of the text, spacing and case ignored
+    positions: dict[int, int] = field(default_factory=dict)  # chunk id -> row
+
+
+def _duplicate_similarity(cfg: RetrievalConfig) -> float | None:
+    """How similar counts as a duplicate; None = keep duplicates."""
+    return cfg.duplicate_similarity if cfg.remove_duplicates else None
+
+
+def fingerprint(text: str) -> int:
+    return hash(" ".join(text.split()).casefold())
 
 
 @dataclass
@@ -35,6 +51,7 @@ class Hit:
     similarity: float | None
     bm25: float | None
     score: float
+    rerank: float | None = None
 
     @classmethod
     def from_row(cls, row, similarity: float | None = None, bm25: float | None = None,
@@ -53,6 +70,7 @@ class Hit:
             "similarity": None if self.similarity is None else round(self.similarity, 4),
             "bm25": None if self.bm25 is None else round(self.bm25, 3),
             "score": round(self.score, 5),
+            "rerank": None if self.rerank is None else round(self.rerank, 4),
         }
 
 
@@ -81,7 +99,7 @@ class SearchIndex:
 
     def _build(self, figure_id: int) -> FigureIndex:
         rows = self.db.all(
-            """SELECT c.id, c.tokens, c.embedding FROM chunks c
+            """SELECT c.id, c.text, c.tokens, c.embedding FROM chunks c
                JOIN documents d ON d.id = c.document_id
                WHERE c.figure_id = ? AND d.status = 'ready' ORDER BY c.id""",
             (figure_id,),
@@ -92,7 +110,39 @@ class SearchIndex:
         vectors = None
         if rows and all(r["embedding"] is not None for r in rows):
             vectors = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
-        return FigureIndex(ids, vectors, bm25)
+        fingerprints = [fingerprint(r["text"]) for r in rows]
+        return FigureIndex(ids, vectors, bm25, fingerprints, {int(c): i for i, c in enumerate(ids)})
+
+    @staticmethod
+    def _distinct(index: FigureIndex, rows: Iterable[int], similarity: float | None, limit: int) -> list[int]:
+        """The rows in the given order, without duplicates of an earlier row (similarity None:
+        with them), at most limit."""
+        if similarity is None:
+            return list(itertools.islice(rows, limit))
+        kept: list[int] = []
+        seen: set[int] = set()
+        for i in rows:
+            if index.fingerprints[i] in seen:
+                continue
+            if similarity < 1 and index.vectors is not None and kept and \
+                    float(np.max(index.vectors[kept] @ index.vectors[i])) >= similarity:
+                continue
+            kept.append(i)
+            seen.add(index.fingerprints[i])
+            if len(kept) >= limit:
+                break
+        return kept
+
+    def drop_duplicates(self, figure_id: int, hits: list[dict], cfg: RetrievalConfig) -> list[dict]:
+        """Hits (as dicts, best first) without duplicates of a better one, if cfg says so; for
+        passages gathered by several searches (agent search). Passages not in the index are kept."""
+        similarity = _duplicate_similarity(cfg)
+        if similarity is None:
+            return hits
+        index = self.get(figure_id)
+        rows = [index.positions.get(h["chunk_id"]) for h in hits]
+        keep = set(self._distinct(index, [r for r in rows if r is not None], similarity, len(rows)))
+        return [h for h, r in zip(hits, rows) if r is None or r in keep]
 
     def get(self, figure_id: int) -> FigureIndex:
         with self._lock:
@@ -143,7 +193,8 @@ class SearchIndex:
             floor = cfg.min_similarity / 2 if i in in_bm25 else cfg.min_similarity
             return float(sims[i]) >= floor
 
-        best = [i for i in sorted(fused, key=fused.get, reverse=True) if keep(i)][:top_k]
+        ranked = (i for i in sorted(fused, key=fused.get, reverse=True) if keep(i))
+        best = self._distinct(index, ranked, _duplicate_similarity(cfg), top_k)
         if not best:
             return []
 

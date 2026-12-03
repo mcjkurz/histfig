@@ -20,6 +20,7 @@ from histfig.db import Database
 from histfig.ingest.jobs import IngestWorker
 from histfig.providers.chat import ChatProvider, list_models
 from histfig.providers.embed import Embedder, make_embedder
+from histfig.providers.rerank import Reranker, make_reranker
 from histfig.retrieval.search import SearchIndex
 from histfig.server.public import RateLimiter, delete_old_visitor_conversations, visitor_cookie
 
@@ -70,6 +71,7 @@ class AppState:
     embedder: Embedder
     chat: ChatProvider
     worker: IngestWorker
+    reranker: Reranker = field(default=None)  # type: ignore[assignment]
     models: ModelCache = field(default=None)  # type: ignore[assignment]
     prefetch_models: bool = True
     public: bool = False
@@ -88,6 +90,8 @@ class AppState:
         if new.embedding != old.embedding:
             self.embedder = make_embedder(new.embedding, key=self.embedding_key)
             self.worker.embedder = self.embedder
+        if new.rerank != old.rerank:
+            self.reranker = make_reranker(new.rerank, key=self.rerank_key)
 
     async def restore(self, staging: Path) -> None:
         """Swap in an unpacked, checked backup (backup.unpack) and use its settings."""
@@ -105,6 +109,9 @@ class AppState:
 
     def embedding_key(self) -> str:
         return self.cfg.embedding_key()  # always the current settings (shares the chat key)
+
+    def rerank_key(self) -> str:
+        return self.cfg.rerank_key()
 
     @property
     def uploads_dir(self) -> Path:
@@ -134,6 +141,7 @@ def create_app(
     embedder: Embedder | None = None,
     chat: ChatProvider | None = None,
     prefetch_models: bool = True,
+    reranker: Reranker | None = None,
     public: bool = False,
 ) -> FastAPI:
     data_dir = Path(data_dir)
@@ -141,11 +149,12 @@ def create_app(
     index = SearchIndex(db)
     embedder = embedder or make_embedder(cfg.embedding)
     chat = chat or ChatProvider(cfg.chat)
+    reranker = reranker or make_reranker(cfg.rerank)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         state = AppState(cfg, data_dir, db, index, embedder, chat,
-                         IngestWorker(db, cfg, embedder, index, data_dir / "uploads"), ModelCache(cfg.chat), prefetch_models,
+                         IngestWorker(db, cfg, embedder, index, data_dir / "uploads"), reranker, ModelCache(cfg.chat), prefetch_models,
                          public, RateLimiter(cfg.public.messages_per_hour, cfg.public.messages_per_hour_per_ip) if public else None)
         if prefetch_models:
             state.models.prefetch()
@@ -153,6 +162,7 @@ def create_app(
         state.images_dir.mkdir(parents=True, exist_ok=True)
         app.state.hf = state
         state.embedder.key = state.embedding_key
+        state.reranker.key = state.rerank_key
         state.worker.start()
         cleaner = asyncio.create_task(_clean_up_daily(state))
         logging.getLogger("histfig").info("Data directory: %s", data_dir)

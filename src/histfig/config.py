@@ -15,6 +15,7 @@ from pathlib import Path
 
 CHAT_PROVIDERS = ("ollama", "openai_compatible")
 EMBED_PROVIDERS = ("ollama", "openai_compatible", "sentence_transformers")
+RERANK_PROVIDERS = ("openai_compatible", "sentence_transformers")
 
 OLLAMA_URL = "http://localhost:11434/v1"
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
@@ -81,6 +82,28 @@ class RetrievalConfig:
     min_similarity: float = 0.2
     rrf_k: int = 60
     agent_steps: int = 5  # agent search: rounds of looking things up before answering
+    # Leave out duplicates: a passage this similar (cosine, 0-1) to a better-ranked one, or whose
+    # text is the same apart from spacing and case. duplicate_similarity = 1: only the latter.
+    remove_duplicates: bool = True
+    duplicate_similarity: float = 0.95
+
+
+@dataclass
+class RerankConfig:
+    """Optional second opinion on the search results: a reranker model reads the question with
+    each candidate passage and scores how well the passage answers it."""
+
+    enabled: bool = False
+    provider: str = "openai_compatible"  # any API with POST {base_url}/rerank (OpenRouter, Cohere, Jina, ...)
+    base_url: str = OPENROUTER_URL
+    api_key: str = ""
+    api_key_env: str = ""
+    model: str = "qwen/qwen3-reranker-8b"
+    candidates: int = 20  # passages found by search that the reranker orders (then the best top_k are used)
+    timeout: float = 60.0
+
+    def resolved_key(self) -> str:
+        return resolve_key(self.api_key, self.api_key_env)
 
 
 @dataclass
@@ -99,15 +122,23 @@ class Config:
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     chunking: ChunkingConfig = field(default_factory=ChunkingConfig)
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
+    rerank: RerankConfig = field(default_factory=RerankConfig)
     public: PublicConfig = field(default_factory=PublicConfig)
 
     def embedding_key(self) -> str:
         """The embedding model's own key; without one, the chat model's key when both use the
         same service. Sharing is resolved here, at use time, so there is never a stale copy."""
-        e, c = self.embedding, self.chat
-        if e.api_key or e.api_key_env:
-            return e.resolved_key()
-        same_service = e.provider == c.provider and e.base_url.rstrip("/") == c.base_url.rstrip("/")
+        return self._own_or_chat_key(self.embedding)
+
+    def rerank_key(self) -> str:
+        """Like embedding_key, for the reranker."""
+        return self._own_or_chat_key(self.rerank)
+
+    def _own_or_chat_key(self, section) -> str:
+        c = self.chat
+        if section.api_key or section.api_key_env:
+            return section.resolved_key()
+        same_service = section.provider == c.provider and section.base_url.rstrip("/") == c.base_url.rstrip("/")
         return c.resolved_key() if same_service else ""
 
     def validate(self) -> list[str]:
@@ -134,6 +165,14 @@ class Config:
             problems.append("retrieval.candidates must be >= 1")
         if self.retrieval.agent_steps < 1:
             problems.append("retrieval.agent_steps must be >= 1")
+        if not 0.5 <= self.retrieval.duplicate_similarity <= 1:
+            problems.append("retrieval.duplicate_similarity must be between 0.5 and 1")
+        if self.rerank.provider not in RERANK_PROVIDERS:
+            problems.append(f"rerank.provider must be one of {RERANK_PROVIDERS}")
+        if self.rerank.enabled and not self.rerank.model:
+            problems.append("rerank.model is empty")
+        if not 1 <= self.rerank.candidates <= 100:
+            problems.append("rerank.candidates must be between 1 and 100")
         return problems
 
 
@@ -162,7 +201,9 @@ def _fill(cls, values: dict):
         if key not in {f.name for f in fields(cls)}:
             continue
         default = getattr(defaults, key)
-        if isinstance(default, list):
+        if isinstance(default, bool):  # before int: bool is a kind of int
+            kwargs[key] = value.strip().lower() in ("true", "1", "yes", "on") if isinstance(value, str) else bool(value)
+        elif isinstance(default, list):
             if not isinstance(value, list):
                 raise ValueError(f"{key} must be a list")
             kwargs[key] = list(dict.fromkeys(str(v).strip() for v in value if str(v).strip()))
@@ -182,6 +223,7 @@ def _from_dict(raw: dict) -> Config:
         embedding=_fill(EmbeddingConfig, raw.get("embedding", {})),
         chunking=_fill(ChunkingConfig, raw.get("chunking", {})),
         retrieval=_fill(RetrievalConfig, raw.get("retrieval", {})),
+        rerank=_fill(RerankConfig, raw.get("rerank", {})),
         public=_fill(PublicConfig, raw.get("public", {})),
     )
 
@@ -263,11 +305,31 @@ overlap = {chunking_overlap}
 # min_similarity: vector-only matches below this (0-1) are left out
 # rrf_k: rank-fusion constant (higher = the two methods' rankings matter more evenly)
 # agent_steps: agent search: rounds of looking things up before answering
+# remove_duplicates: leave out passages that duplicate a better one, e.g. the same text uploaded
+#   twice in different files (true/false)
+# duplicate_similarity: how similar (0.5-1) counts as a duplicate (1 = only identical text)
 top_k = {retrieval_top_k}
 candidates = {retrieval_candidates}
 min_similarity = {retrieval_min_similarity}
 rrf_k = {retrieval_rrf_k}
 agent_steps = {retrieval_agent_steps}
+remove_duplicates = {retrieval_remove_duplicates}
+duplicate_similarity = {retrieval_duplicate_similarity}
+
+[rerank]
+# Optional: a reranker model re-orders the passages search found, by how well each answers the
+# question. provider: "openai_compatible" (any API with /rerank: OpenRouter, Cohere, Jina, ...)
+# or "sentence_transformers" (a CrossEncoder inside HistFig; base_url and api_key are ignored).
+# Without a key of its own it uses the chat model's key, when both use the same service.
+enabled = {rerank_enabled}
+provider = {rerank_provider}
+base_url = {rerank_base_url}
+api_key = {rerank_api_key}
+api_key_env = {rerank_api_key_env}
+model = {rerank_model}
+# How many passages found by search the reranker orders; the best top_k of them are used.
+candidates = {rerank_candidates}
+timeout = {rerank_timeout}
 
 [public]
 # Only used with `histfig serve --public` (a read-only server you share with others).

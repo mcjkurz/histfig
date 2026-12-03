@@ -19,6 +19,7 @@ async def check_models(cfg) -> bool:
     """Send one tiny request to each configured model and print the outcome."""
     from histfig.providers.chat import ChatProvider, check_chat
     from histfig.providers.embed import check_embedder, make_embedder
+    from histfig.providers.rerank import check_reranker, make_reranker
 
     checks = [
         (f"Chat:      {cfg.chat.provider} {cfg.chat.model} @ {cfg.chat.base_url}",
@@ -26,6 +27,9 @@ async def check_models(cfg) -> bool:
         (f"Embedding: {cfg.embedding.provider} {cfg.embedding.model}",
          lambda: check_embedder(make_embedder(cfg.embedding, key=cfg.embedding_key))),
     ]
+    if cfg.rerank.enabled:
+        checks.append((f"Reranker:  {cfg.rerank.provider} {cfg.rerank.model}",
+                       lambda: check_reranker(make_reranker(cfg.rerank, key=cfg.rerank_key))))
     ok = True
     for title, check in checks:
         print(title)

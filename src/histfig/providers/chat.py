@@ -39,10 +39,7 @@ def _error_text(resp: httpx.Response) -> str:
 
 
 async def list_models(base_url: str, api_key: str = "", timeout: float = 10, path: str = "/models") -> list[str]:
-    """Model ids from GET {base_url}/models (works for OpenAI-style APIs and Ollama).
-
-    OpenRouter lists embedding models separately: pass path="/embeddings/models".
-    """
+    """Model ids from GET {base_url}{path} (works for OpenAI-style APIs and Ollama)."""
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.get(base_url.rstrip("/") + path, headers=_headers(api_key))
         if resp.status_code != 200:
@@ -51,9 +48,13 @@ async def list_models(base_url: str, api_key: str = "", timeout: float = 10, pat
         return sorted(m["id"] for m in data if "id" in m)
 
 
-async def available_models(base_url: str, api_key: str = "", embedding: bool = False) -> list[str]:
-    """The models a provider offers (OpenRouter keeps embedding models in a separate list)."""
-    path = "/embeddings/models" if embedding and "openrouter.ai" in base_url else "/models"
+# OpenRouter lists embedding and reranker models apart from the chat models
+OPENROUTER_LISTS = {"chat": "/models", "embedding": "/embeddings/models", "rerank": "/rerank/models"}
+
+
+async def available_models(base_url: str, api_key: str = "", kind: str = "chat") -> list[str]:
+    """The models a provider offers, for kind "chat", "embedding" or "rerank"."""
+    path = OPENROUTER_LISTS[kind] if "openrouter.ai" in base_url else "/models"
     return await list_models(base_url, api_key, path=path)
 
 
